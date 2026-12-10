@@ -1,0 +1,1448 @@
+from pathlib import Path
+import json
+import os
+import re
+import urllib.error
+import urllib.request
+
+import frontmatter
+import streamlit as st
+
+
+ROOT = Path(__file__).resolve().parent
+ARTICLES = ROOT / "articles"
+FIELDS = (
+    "name", "scientific_name", "animal_group", "habitat", "range", "diet",
+    "iucn_status", "status_checked", "tags", "source", "source_url",
+)
+STOP = {"какие", "какой", "какая", "животные", "животных", "виды", "найди",
+        "покажи", "живут", "живет", "в", "на", "и", "по", "чем", "со",
+        "статусом", "статус"}
+
+
+def load_cards():
+    """Читает все Markdown-карточки из articles и её подпапок."""
+    cards = []
+    for path in sorted(ARTICLES.rglob("*.md")):
+        post = frontmatter.load(path)
+        card = dict(post.metadata)
+        card["body"] = post.content.strip()
+        card["path"] = str(path.relative_to(ROOT))
+        for field in FIELDS:
+            if not card.get(field):
+                raise ValueError(f"{path.name}: не заполнено поле {field}")
+        cards.append(card)
+    return cards
+
+
+def normalize(value):
+    return " ".join(str(value).lower().replace("ё", "е").split())
+
+
+def search_cards(cards, question, group, status):
+    """Простой поиск по тексту карточки и нескольким понятным синонимам."""
+    words = [w for w in re.findall(r"[а-яa-z0-9]+", normalize(question))
+             if w not in STOP and len(w) > 1]
+    found = []
+
+    for card in cards:
+        if group != "Все" and card["animal_group"] != group:
+            continue
+        if status != "Все" and card["iucn_status"] != status:
+            continue
+
+        text = normalize(" ".join(str(card.get(k, "")) for k in
+                     ("name", "scientific_name", "animal_group", "habitat",
+                      "range", "diet", "iucn_status", "tags", "body")))
+        score = sum(1 for word in words if word in text)
+
+        if any(w.startswith("травояд") for w in words) and "раст" in normalize(card["diet"]):
+            score += 2
+        if any(w.startswith("хищ") for w in words) and "хищ" in normalize(card["diet"]):
+            score += 2
+        if any(w.startswith("холод") or w.startswith("мороз") for w in words):
+            if any(x in text for x in ("арктик", "антарктик", "поляр", "снег", "холод")):
+                score += 2
+        if any(w.startswith("африк") for w in words) and "африк" in normalize(card["range"]):
+            score += 2
+
+        if not words or score:
+            found.append((score, card))
+
+    found.sort(key=lambda item: (-item[0], item[1]["name"]))
+    return [card for _, card in found]
+
+
+def similar_cards(selected, cards):
+    fields = ("animal_group", "habitat", "range", "diet", "iucn_status")
+    ranked = []
+    for card in cards:
+        if card["scientific_name"] == selected["scientific_name"]:
+            continue
+        score = sum(normalize(card.get(f, "")) == normalize(selected.get(f, ""))
+                    for f in fields)
+        if score:
+            ranked.append((score, card))
+    ranked.sort(key=lambda item: (-item[0], item[1]["name"]))
+    return [card for _, card in ranked[:5]]
+
+
+def relation_graph(card):
+    """Строит простую схему: животное связано с его основными признаками."""
+    def q(value):
+        return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ") + '"'
+    lines = [
+        "graph Animal {",
+        '  graph [rankdir="LR"];',
+        '  node [shape="box", style="rounded,filled", fillcolor="#eaf2f8"];',
+        f"  animal [label={q(card['name'])}, fillcolor=\"#d6eaf8\"];",
+    ]
+    for key, label in (
+        ("animal_group", "Группа"), ("habitat", "Среда"),
+        ("range", "Регион"), ("diet", "Питание"),
+        ("iucn_status", "Статус"), ("source", "Источник"),
+    ):
+        lines.append(f"  {key} [label={q(label + ': ' + str(card[key]))}];")
+        lines.append(f"  animal -- {key};")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def rag_answer(question, cards):
+    """Пробует сформулировать ответ через локальную Ollama."""
+    model = os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
+    context = "\n\n".join(
+        f"{c['name']}: {c['body'][:700]}\n"
+        f"Среда: {c['habitat']}; регион: {c['range']}; "
+        f"питание: {c['diet']}; статус: {c['iucn_status']}."
+        for c in cards[:3]
+    )
+    prompt = (
+        "Ответь по-русски только по этим карточкам. Не придумывай сведения. "
+        "Если данных недостаточно, скажи об этом.\n\n"
+        f"Карточки:\n{context}\n\nВопрос: {question}"
+    )
+    data = json.dumps(
+        {"model": model, "prompt": prompt, "stream": False},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        "http://localhost:11434/api/generate",
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=45) as response:
+            return json.loads(response.read().decode("utf-8")).get("response", "").strip()
+    except (urllib.error.URLError, TimeoutError, ValueError, KeyError):
+        return ""
+
+
+def main():
+    st.set_page_config(page_title="Зоопарк", page_icon="🦒", layout="wide")
+    st.title("Зоопарк: база знаний о животных")
+    st.write("Задайте вопрос, чтобы найти карточки и ответ по материалам базы.")
+
+    try:
+        cards = load_cards()
+    except Exception as error:
+        st.error(f"Не удалось прочитать карточки: {error}")
+        st.stop()
+
+    st.caption(f"Карточек в базе: {len(cards)}")
+    groups = ["Все"] + sorted({c["animal_group"] for c in cards})
+    statuses = ["Все"] + sorted({c["iucn_status"] for c in cards})
+
+    with st.form("search"):
+        question = st.text_input("Вопрос", placeholder="Например: какие травоядные живут в Африке?")
+        left, right = st.columns(2)
+        group = left.selectbox("Группа", groups)
+        status = right.selectbox("Статус IUCN", statuses)
+        submitted = st.form_submit_button("Найти")
+
+    if submitted:
+        st.session_state["question"] = question
+        st.session_state["results"] = search_cards(cards, question, group, status)
+
+    question = st.session_state.get("question", "")
+    results = st.session_state.get("results", cards[:5])
+
+    if question:
+        st.subheader("Ответ по найденным карточкам")
+        if not results:
+            st.info("В базе недостаточно информации для ответа.")
+        else:
+            answer = rag_answer(question, results)
+            if answer:
+                st.write(answer)
+            else:
+                st.write("Локальная Ollama не запущена. Ниже показаны найденные сведения и источники.")
+            st.caption("Ответ формируется только по найденным карточкам.")
+
+    st.subheader("Карточки")
+    if not results:
+        st.info("Совпадений нет. Попробуйте изменить вопрос или фильтры.")
+        return
+
+    names = [c["name"] for c in results]
+    selected_name = st.selectbox("Выберите животное", names)
+    selected = next(c for c in results if c["name"] == selected_name)
+
+    with st.expander("Сведения о виде", expanded=True):
+        st.write(selected["body"])
+        st.write(f"**Научное название:** {selected['scientific_name']}")
+        st.write(f"**Группа:** {selected['animal_group']}")
+        st.write(f"**Среда:** {selected['habitat']}")
+        st.write(f"**Регион:** {selected['range']}")
+        st.write(f"**Питание:** {selected['diet']}")
+        st.write(f"**Статус IUCN:** {selected['iucn_status']}")
+        st.write(f"**Дата проверки:** {selected['status_checked']}")
+        st.markdown(f"[Источник: {selected['source']}]({selected['source_url']})")
+
+    st.subheader("Карта связей")
+    st.graphviz_chart(relation_graph(selected))
+
+    alike = similar_cards(selected, cards)
+    if alike:
+        st.subheader("Похожие виды")
+        for card in alike:
+            st.write(f"- {card['name']} — [источник]({card['source_url']})")
+
+
+if __name__ == "__main__":
+    main()
+
+# Зоопарк: интеллектуальная база знаний о животных
+
+Справочник для посетителей зоопарка и школьников. В карточках указаны названия видов, среда обитания, регион, питание, статус IUCN и ссылки на источники.
+
+## Возможности
+
+- поиск по словам и признакам карточек;
+- фильтр по группе животных и статусу;
+- простая карта связей выбранного вида;
+- поиск похожих видов по общим признакам;
+- RAG-ответ по найденным карточкам с источниками;
+- если локальная модель недоступна, приложение показывает карточки без генерации.
+
+## Запуск
+
+Откройте терминал в папке проекта:
+
+```powershell
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m streamlit run app.py
+```
+
+Карточки остаются в папке `articles/`.
+
+## Необязательная модель
+
+Для генерации ответа установите и запустите Ollama, затем скачайте модель `qwen2.5:3b`. Без модели остаются доступны поиск, карточки и ссылки. Имя модели можно изменить через переменную окружения `OLLAMA_MODEL`.
+
+streamlit
+python-frontmatter
+graphviz
+
+---
+name: Красный фламинго
+scientific_name: Phoenicopterus ruber
+animal_group: птица
+habitat: водно-болотные угодья
+range: Америка (Карибский бассейн и Галапагосы)
+diet: всеядное (водоросли, ракообразные)
+iucn_status: LC
+status_checked: '2026-12-09'
+tags:
+- околоводная птица
+- стайная птица
+source: San Diego Zoo
+source_url: https://sdzwildlifeexplorers.org/animals/american-flamingo
+---
+
+# Красный фламинго
+
+## Краткое описание
+
+Длинноногая птица с изогнутым клювом держится большими группами.
+
+## Среда обитания и регион
+
+Кормится на мелководье лагун и солёных озёр. Встречается в Карибском бассейне и на Галапагосских островах.
+
+## Питание и особенности
+
+Опускает голову в воду и процеживает корм через пластинки клюва. Поедает водоросли и мелких беспозвоночных. [Источник — San Diego Zoo](https://sdzwildlifeexplorers.org/animals/american-flamingo).
+
+## Охранный статус
+
+LC (вызывает наименьшие опасения). Год оценки — 2020. [Оценка IUCN в BirdLife DataZone](https://datazone.birdlife.org/species/factsheet/american-flamingo-phoenicopterus-ruber).
+
+---
+name: Белоголовый орлан
+scientific_name: Haliaeetus leucocephalus
+animal_group: птица
+habitat: берега водоёмов
+range: Северная Америка
+diet: хищник (рыба)
+iucn_status: LC
+status_checked: '2026-12-09'
+tags:
+- хищная птица
+- рыболов
+source: Smithsonian’s National Zoo
+source_url: https://nationalzoo.si.edu/animals/bald-eagle
+---
+
+# Белоголовый орлан
+
+## Краткое описание
+
+У взрослого орлана белые голова и хвост. Молодые птицы приобретают эту окраску постепенно.
+
+## Среда обитания и регион
+
+Живёт в Северной Америке возле озёр, рек и морских побережий. Гнездо часто устраивает на высоком дереве.
+
+## Питание и особенности
+
+Ловит рыбу сильными лапами с изогнутыми когтями. Также ест водоплавающих птиц и падаль. [Источник — Smithsonian’s National Zoo](https://nationalzoo.si.edu/animals/bald-eagle).
+
+## Охранный статус
+
+LC (вызывает наименьшие опасения). Год оценки — 2024. [Оценка IUCN в BirdLife DataZone](https://datazone.birdlife.org/species/factsheet/bald-eagle-haliaeetus-leucocephalus).
+
+---
+name: Африканский страус
+scientific_name: Struthio camelus
+animal_group: птица
+habitat: саванна
+range: Африка
+diet: всеядное (растения, насекомые)
+iucn_status: LC
+status_checked: '2026-12-09'
+tags:
+- нелетающая птица
+- бег
+source: San Diego Zoo
+source_url: https://animals.sandiegozoo.org/animals/ostrich
+---
+
+# Африканский страус
+
+## Краткое описание
+
+Крупная нелетающая птица с длинными ногами. На каждой стопе два пальца.
+
+## Среда обитания и регион
+
+Встречается на открытых африканских равнинах и в саваннах.
+
+## Питание и особенности
+
+Собирает семена, листья и плоды, иногда ловит насекомых. Большие расстояния преодолевает бегом. [Источник — San Diego Zoo](https://animals.sandiegozoo.org/animals/ostrich).
+
+## Охранный статус
+
+LC (вызывает наименьшие опасения). Год оценки — 2025. [Оценка IUCN в BirdLife DataZone](https://datazone.birdlife.org/species/factsheet/common-ostrich-struthio-camelus).
+
+---
+name: Императорский пингвин
+scientific_name: Aptenodytes forsteri
+animal_group: птица
+habitat: морской лёд
+range: Антарктика
+diet: хищник (рыба, кальмары, криль)
+iucn_status: EN
+status_checked: '2026-12-09'
+tags:
+- нелетающая птица
+- морская птица
+source: SeaWorld
+source_url: https://seaworld.org/animals/facts/birds/penguins/
+---
+
+# Императорский пингвин
+
+## Краткое описание
+
+Крупнейший из современных пингвинов. Родители по очереди кормят птенца.
+
+## Среда обитания и регион
+
+Колонии размножаются на устойчивом морском льду у берегов Антарктиды. Птицы кормятся в окружающих водах.
+
+## Питание и особенности
+
+Ныряет за рыбой, кальмарами и крилем. Под водой движется взмахами крыльев. [Источник — SeaWorld](https://seaworld.org/animals/facts/birds/penguins/).
+
+## Охранный статус
+
+EN (под угрозой исчезновения). Год оценки — 2026. [Оценка IUCN в BirdLife DataZone](https://datazone.birdlife.org/species/factsheet/emperor-penguin-aptenodytes-forsteri).
+[Сообщение IUCN об оценке 2026 года](https://iucn.org/press-release/202604/emperor-penguin-and-antarctic-fur-seal-now-endangered-due-climate-change-iucn).
+
+---
+name: Розовый пеликан
+scientific_name: Pelecanus onocrotalus
+animal_group: птица
+habitat: водно-болотные угодья
+range: Африка и Евразия
+diet: хищник (рыба)
+iucn_status: LC
+status_checked: '2026-12-09'
+tags:
+- околоводная птица
+- стайная птица
+source: Gdańsk Zoo
+source_url: https://zoo.gdansk.pl/en/animals/eastern-white-pelican/
+---
+
+# Розовый пеликан
+
+## Краткое описание
+
+Крупная водоплавающая птица с длинным клювом и растяжимым кожистым мешком под ним.
+
+## Среда обитания и регион
+
+Встречается в Африке и Евразии. Держится на озёрах, в дельтах рек и на других мелководных водоёмах.
+
+## Питание и особенности
+
+Ловит рыбу, зачерпывая её клювом. Перед тем как проглотить добычу, выпускает воду из горлового мешка. [Источник — Gdańsk Zoo](https://zoo.gdansk.pl/en/animals/eastern-white-pelican/).
+
+## Охранный статус
+
+LC (вызывает наименьшие опасения). Год оценки — 2020. [Оценка IUCN в BirdLife DataZone](https://datazone.birdlife.org/species/factsheet/great-white-pelican-pelecanus-onocrotalus).
+
+---
+name: Обыкновенный павлин
+scientific_name: Pavo cristatus
+animal_group: птица
+habitat: редколесье
+range: Азия (Южная Азия)
+diet: всеядное (семена, насекомые)
+iucn_status: LC
+status_checked: '2026-12-09'
+tags:
+- курообразные
+- наземная птица
+source: San Diego Zoo
+source_url: https://animals.sandiegozoo.org/animals/peafowl
+---
+
+# Обыкновенный павлин
+
+## Краткое описание
+
+Самец во время ухаживания разворачивает веером длинные перья надхвостья.
+
+## Среда обитания и регион
+
+В природе живёт в Южной Азии. Кормится на открытых участках возле зарослей и лесных опушек.
+
+## Питание и особенности
+
+Ищет на земле семена, плоды и мелких животных. На ночь может подниматься на деревья. [Источник — San Diego Zoo](https://animals.sandiegozoo.org/animals/peafowl).
+
+## Охранный статус
+
+LC (вызывает наименьшие опасения). Год оценки — 2016. [Оценка IUCN в BirdLife DataZone](https://datazone.birdlife.org/species/factsheet/indian-peafowl-pavo-cristatus).
+
+---
+name: Северный бурый киви
+scientific_name: Apteryx mantelli
+animal_group: птица
+habitat: лес
+range: Новая Зеландия (Северный остров)
+diet: всеядное (беспозвоночные, плоды)
+iucn_status: VU
+status_checked: '2026-12-09'
+tags:
+- нелетающая птица
+- ночная птица
+source: Smithsonian’s National Zoo
+source_url: https://nationalzoo.si.edu/animals/north-island-brown-kiwi
+---
+
+# Северный бурый киви
+
+## Краткое описание
+
+Нелетающая птица с небольшими крыльями и длинным клювом. Обычно выходит на поиски пищи в сумерках.
+
+## Среда обитания и регион
+
+Обитает на Северном острове Новой Зеландии, в том числе в лесах и густых зарослях.
+
+## Питание и особенности
+
+Ищет червей и других беспозвоночных в подстилке, ест и растительный корм. Ноздри у конца клюва помогают находить добычу. [Источник — Smithsonian’s National Zoo](https://nationalzoo.si.edu/animals/north-island-brown-kiwi).
+
+## Охранный статус
+
+VU (уязвимый вид). Год оценки — 2017. [Оценка IUCN в BirdLife DataZone](https://datazone.birdlife.org/species/factsheet/north-island-brown-kiwi-apteryx-mantelli).
+
+---
+name: Красный ара
+scientific_name: Ara macao
+animal_group: птица
+habitat: тропический лес
+range: Центральная и Южная Америка
+diet: растительная пища (плоды, орехи, семена)
+iucn_status: LC
+status_checked: '2026-12-09'
+tags:
+- попугай
+- лесная птица
+source: Szeged Zoo
+source_url: https://zooszeged.hu/en/scarlet-macaw/
+---
+
+# Красный ара
+
+## Краткое описание
+
+Крупный длиннохвостый попугай. На фоне красного оперения хорошо видны жёлтые и синие перья крыльев.
+
+## Среда обитания и регион
+
+В природе населяет тропические леса Центральной и Южной Америки. Много времени проводит в кронах деревьев.
+
+## Питание и особенности
+
+Ест плоды, семена и орехи. Мощный изогнутый клюв помогает вскрывать твёрдые оболочки. [Источник — Szeged Zoo](https://zooszeged.hu/en/scarlet-macaw/).
+
+## Охранный статус
+
+LC (вызывает наименьшие опасения). Год оценки — 2022. [Оценка IUCN в BirdLife DataZone](https://datazone.birdlife.org/species/factsheet/scarlet-macaw-ara-macao).
+
+---
+name: Полярная сова
+scientific_name: Bubo scandiacus
+animal_group: птица
+habitat: тундра
+range: Арктика
+diet: хищник (лемминги, птицы)
+iucn_status: VU
+status_checked: '2026-12-09'
+tags:
+- хищная птица
+- северный
+source: Zoo Dresden
+source_url: https://www.zoo-dresden.de/en/animal/snowy-owl/
+---
+
+# Полярная сова
+
+## Краткое описание
+
+Светлая окраска помогает сове сливаться со снегом. В оперении самок обычно больше тёмных отметин.
+
+## Среда обитания и регион
+
+Гнездится на открытых участках тундры Евразии и Северной Америки. Вне сезона размножения может перемещаться к югу.
+
+## Питание и особенности
+
+Ловит леммингов и других мелких млекопитающих, иногда птиц. В условиях полярного дня охотится при свете. [Источник — Zoo Dresden](https://www.zoo-dresden.de/en/animal/snowy-owl/).
+
+## Охранный статус
+
+VU (уязвимый вид). Год оценки — 2021. [Оценка IUCN в BirdLife DataZone](https://datazone.birdlife.org/species/factsheet/snowy-owl-bubo-scandiacus).
+
+---
+name: Большой тукан
+scientific_name: Ramphastos toco
+animal_group: птица
+habitat: редколесье
+range: Южная Америка
+diet: всеядное (плоды, яйца, насекомые)
+iucn_status: LC
+status_checked: '2026-12-09'
+tags:
+- тукан
+- древесная птица
+source: Phoenix Zoo
+source_url: https://www.phoenixzoo.org/explore/animals/toco-toucan/
+---
+
+# Большой тукан
+
+## Краткое описание
+
+У большого тукана чёрное оперение, белое горло и заметный оранжевый клюв.
+
+## Среда обитания и регион
+
+Встречается в Южной Америке в редколесьях, на опушках и открытых пространствах с отдельными деревьями.
+
+## Питание и особенности
+
+Основу рациона составляют плоды. Также поедает насекомых и яйца птиц. Длинным клювом достаёт плоды с веток. [Источник — Phoenix Zoo](https://www.phoenixzoo.org/explore/animals/toco-toucan/).
+
+## Охранный статус
+
+LC (вызывает наименьшие опасения). Год оценки — 2025. [Оценка IUCN в BirdLife DataZone](https://datazone.birdlife.org/species/factsheet/toco-toucan-ramphastos-toco).
+
+---
+name: Африканский слон
+scientific_name: Loxodonta africana
+animal_group: млекопитающее
+habitat: саванна
+range: Африка
+diet: растительная пища
+iucn_status: EN
+status_checked: 2025-04-09
+tags: [крупное животное]
+source: IUCN Red List
+source_url: https://www.iucnredlist.org/species/12392/3339343
+---
+
+# Африканский слон
+
+Африканский слон — самое крупное наземное млекопитающее. Обитает в саваннах и лесах Африки. Питается растительной пищей: травой, листьями, ветками и фруктами. Живёт стадами, которые возглавляет старая самка. 
+
+## Среда обитания
+Саванны, леса и болота Африки.
+
+## Питание
+Растительноядное животное. В природе ест много травы и листвы.
+
+## Охранный статус
+EN (Под угрозой исчезновения). Статус проверен по базе IUCN Red List 9 апреля 2025 года.
+---
+name: Шимпанзе
+scientific_name: Pan troglodytes
+animal_group: млекопитающее
+habitat: тропический лес
+range: Африка
+diet: всеядное
+iucn_status: EN
+status_checked: 2026-10-29
+tags: [примат, обезьяна]
+source: IUCN Red List
+source_url: https://www.iucnredlist.org/species/15933/129038584
+---
+
+# Шимпанзе
+
+Шимпанзе — человекообразная обезьяна, обитающая в тропических лесах и саваннах Африки. Питаются они всеядной пищей: фруктами, листьями, орехами, а также насекомыми и мясом мелких животных. Живут социальными группами со сложной иерархией и умеют использовать простые орудия труда.
+
+## Среда обитания
+Тропические леса и влажные саванны Африки.
+
+## Питание
+Всеядное: фрукты, листья, насекомые, изредка мясо.
+
+## Охранный статус
+EN (Под угрозой исчезновения). Статус проверен по базе IUCN Red List 29 октября 2026 года.
+---
+name: Большая панда
+scientific_name: Ailuropoda melanoleuca
+animal_group: млекопитающее
+habitat: горный лес
+range: Азия (Китай)
+diet: растительная пища (бамбук)
+iucn_status: VU
+status_checked: 2026-10-29
+tags: [бамбук, медведь]
+source: IUCN Red List
+source_url: https://www.iucnredlist.org/species/712/121745669
+---
+
+# Большая панда
+
+Большая панда — медведь с черно-белым окрасом, обитающий в горных бамбуковых лесах Китая. Хотя у нее пищеварительная система хищника, в природе она питается почти исключительно растительной пищей — бамбуком. Панды проводят за едой до 14 часов в сутки.
+
+## Среда обитания
+Горные бамбуковые леса в провинции Сычуань (Китай).
+
+## Питание
+Растительная пища. Основной рацион в природе — бамбук.
+
+## Охранный статус
+VU (Уязвимый). Статус проверен по базе IUCN Red List 29 октября 2026 года.
+---
+name: Жираф
+scientific_name: Giraffa camelopardalis
+animal_group: млекопитающее
+habitat: саванна
+range: Африка
+diet: растительная пища
+iucn_status: EN
+status_checked: 2026-10-29
+tags: [парнокопытное, высокое]
+source: IUCN Red List
+source_url: https://www.iucnredlist.org/species/9194/136266150
+---
+
+# Жираф
+
+Жираф — самое высокое наземное животное, обитающее в африканских саваннах. Благодаря длинной шее и языку он может питаться листьями с верхушек деревьев (особенно акаций), которые недоступны другим животным. Живут небольшими стадами, обладают отличным зрением.
+
+## Среда обитания
+Саванны и редколесья Африки.
+
+## Питание
+Растительная пища (листья деревьев, побеги).
+
+## Охранный статус
+EN (Под угрозой исчезновения). Статус проверен по базе IUCN Red List 29 октября 2026 года.
+---
+name: Лев
+scientific_name: Panthera leo
+animal_group: млекопитающее
+habitat: саванна
+range: Африка
+diet: хищник (мясо)
+iucn_status: VU
+status_checked: 2026-10-29
+tags: [хищник, кошачьи]
+source: IUCN Red List
+source_url: https://www.iucnredlist.org/species/15951/231054408
+---
+
+# Лев
+
+Лев — крупный хищник из семейства кошачьих, обитающий в саваннах Африки. Питается мясом: охотится на антилоп, зебр и других копытных. Живут львы прайдами, где охотятся в основном самки, а самцы защищают территорию.
+
+## Среда обитания
+Африканские саванны и травянистые равнины.
+
+## Питание
+Хищник. В природе питается копытными животными.
+
+## Охранный статус
+VU (Уязвимый). Статус проверен по базе IUCN Red List 29 октября 2026 года.
+---
+name: Сурикат
+scientific_name: Suricata suricatta
+animal_group: млекопитающее
+habitat: саванна
+range: Африка
+diet: всеядное (насекомые, ящерицы)
+iucn_status: LC
+status_checked: 2026-10-29
+tags: [хищник, стайное]
+source: IUCN Red List
+source_url: https://www.iucnredlist.org/species/41640/45207502
+---
+
+# Сурикат
+
+Сурикаты — небольшие млекопитающие из семейства мангустовых, обитающие в пустынях и саваннах Южной Африки. Питаются всеядной пищей: насекомыми, скорпионами, ящерицами, птичьими яйцами и кореньями. Живут большими сплоченными группами и роют сложные подземные норы.
+
+## Среда обитания
+Засушливые саванны и полупустыни Африки.
+
+## Питание
+Насекомые, мелкие беспозвоночные, ящерицы, фрукты.
+
+## Охранный статус
+LC (Вызывающие наименьшие опасения). Статус проверен по базе IUCN Red List 29 октября 2026 года.
+---
+name: Орангутан
+scientific_name: Pongo
+animal_group: млекопитающее
+habitat: тропический лес
+range: Азия (Борнео, Суматра)
+diet: всеядное (фрукты, листья)
+iucn_status: CR
+status_checked: 2026-10-29
+tags: [примат, обезьяна, древесный]
+source: IUCN Red List
+source_url: https://www.iucnredlist.org/species/17974/17968423
+---
+
+# Орангутан
+
+Орангутаны — крупные человекообразные обезьяны, обитающие на островах Борнео и Суматра. Большую часть жизни они проводят на деревьях. Питаются преимущественно растительной пищей: фруктами, листьями, корой и побегами. Это одни из самых умных животных, которые строят себе гнезда для сна каждую ночь.
+
+## Среда обитания
+Тропические дождевые леса Юго-Восточной Азии.
+
+## Питание
+В основном фрукты и листья, иногда насекомые.
+
+## Охранный статус
+CR (В критической опасности). Статус проверен по базе IUCN Red List 29 октября 2026 года.
+---
+name: Белый медведь
+scientific_name: Ursus maritimus
+animal_group: млекопитающее
+habitat: Арктика (льды)
+range: Арктика
+diet: хищник (тюлени)
+iucn_status: VU
+status_checked: 2026-10-29
+tags: [хищник, северный]
+source: IUCN Red List
+source_url: https://www.iucnredlist.org/species/22823/14871490
+---
+
+# Белый медведь
+
+Белый медведь — крупный хищник, обитающий в Арктике. Отлично приспособлен к холоду благодаря толстому слою жира и белой шерсти. Питается в основном мясом: охотится на тюленей, поджидая их у лунок во льдах. Из-за таяния арктических льдов вид находится под угрозой.
+
+## Среда обитания
+Арктические льды и побережья Северного Ледовитого океана.
+
+## Питание
+Хищник. В природе питается преимущественно тюленями.
+
+## Охранный статус
+VU (Уязвимый). Статус проверен по базе IUCN Red List 29 октября 2026 года.
+---
+name: Красная панда
+scientific_name: Ailurus fulgens
+animal_group: млекопитающее
+habitat: горный лес
+range: Азия (Гималаи)
+diet: всеядное (бамбук, фрукты)
+iucn_status: EN
+status_checked: 2026-10-29
+tags: [бамбук, хищник]
+source: IUCN Red List
+source_url: https://www.iucnredlist.org/species/714/11013769
+---
+
+# Красная панда
+
+Красная панда — небольшое млекопитающее с рыжей шерстью и длинным хвостом, обитающее в горных лесах Гималаев. Питается в основном растительной пищей (бамбуком), но может есть фрукты, яйца и мелких насекомых. Ведет ночной и сумеречный образ жизни, хорошо лазает по деревьям.
+
+## Среда обитания
+Горные бамбуковые леса (Гималаи, Китай, Мьянма).
+
+## Питание
+В основном бамбук, а также фрукты и мелкие животные.
+
+## Охранный статус
+EN (Под угрозой исчезновения). Статус проверен по базе IUCN Red List 29 октября 2026 года.
+---
+name: Тигр
+scientific_name: Panthera tigris
+animal_group: млекопитающее
+habitat: тропический лес
+range: Азия
+diet: хищник (мясо)
+iucn_status: EN
+status_checked: 2026-10-29
+tags: [хищник, кошачьи, красная книга]
+source: IUCN Red List
+source_url: https://www.iucnredlist.org/species/15955/50659951
+---
+
+# Тигр
+
+Тигр — самый крупный представитель семейства кошачьих, обитающий в лесах Азии. Это одиночный хищник, который питается мясом: оленями, кабанами и другими копытными. Отлично плавает и охотится из засады. Численность тигров сокращается из-за браконьерства и потери мест обитания.
+
+## Среда обитания
+Тропические, субтропические и таежные леса Азии.
+
+## Питание
+Хищник. В природе охотится на крупных копытных.
+
+## Охранный статус
+EN (Под угрозой исчезновения). Статус проверен по базе IUCN Red List 29 октября 2026 года.
+---
+name: Сейшельская гигантская черепаха
+scientific_name: Aldabrachelys gigantea
+animal_group: рептилия
+habitat: травянистая равнина
+range: Африка (Сейшельские острова)
+diet: растительная пища (травы, листья)
+iucn_status: VU
+status_checked: '2026-12-09'
+tags:
+- черепаха
+- островной вид
+source: Zoo Zürich
+source_url: https://zoo.ch/en/conservation/animal-and-plant-encyclopedia/aldabra-giant-tortoise
+---
+
+# Сейшельская гигантская черепаха
+
+## Краткое описание
+
+Эту крупную сухопутную черепаху также называют альдабрской. Тяжёлый панцирь поддерживают массивные ноги.
+
+## Среда обитания и регион
+
+Естественная популяция обитает на атолле Альдабра в Индийском океане. Черепахи пасутся на открытых участках и заходят в кустарниковые заросли.
+
+## Питание и особенности
+
+Щиплет траву, объедает листья кустарников. Длинная шея помогает дотянуться до ветвей над землёй. [Источник — Zoo Zürich](https://zoo.ch/en/conservation/animal-and-plant-encyclopedia/aldabra-giant-tortoise).
+
+## Охранный статус
+
+Глобальная категория — VU (уязвимый вид). [Сведения о статусе](https://doi.org/10.2305/IUCN.UK.1996.RLTS.T9010A12949962.en).
+
+---
+name: Мексиканский аксолотль
+scientific_name: Ambystoma mexicanum
+animal_group: земноводное
+habitat: пресный водоём
+range: Северная Америка (Мексика)
+diet: хищник (черви, личинки, мелкая рыба)
+iucn_status: CR
+status_checked: '2026-12-09'
+tags:
+- амфибия
+- пресноводный вид
+source: Lincoln Park Zoo
+source_url: https://www.lpzoo.org/animals/axolotl/
+---
+
+# Мексиканский аксолотль
+
+## Краткое описание
+
+Аксолотль сохраняет наружные жабры и во взрослом возрасте. По бокам головы видны три пары ветвистых жабр.
+
+## Среда обитания и регион
+
+В природе сохранился в водной системе Сочимилько на территории Мехико. Живёт в пресной воде среди донной растительности.
+
+## Питание и особенности
+
+Находит червей, личинок насекомых и других небольших водных животных. Резко открывает рот и втягивает добычу с водой. [Источник — Lincoln Park Zoo](https://www.lpzoo.org/animals/axolotl/).
+
+## Охранный статус
+
+Глобальная категория — CR (на грани полного исчезновения). [Сведения о статусе](https://doi.org/10.2305/IUCN.UK.2020-3.RLTS.T1095A53947343.en).
+
+---
+name: Рыба-клоун (амфиприон оцеллярис)
+scientific_name: Amphiprion ocellaris
+animal_group: рыба
+habitat: коралловый риф
+range: Восток Индийского и запад Тихого океана
+diet: всеядное (мелкие ракообразные, водоросли)
+iucn_status: LC
+status_checked: '2026-12-09'
+tags:
+- рифовая рыба
+- симбиоз
+source: Animal Diversity Web
+source_url: https://animaldiversity.org/accounts/Amphiprion_ocellaris/
+---
+
+# Рыба-клоун (амфиприон оцеллярис)
+
+## Краткое описание
+
+У этой небольшой рифовой рыбы на теле три светлые поперечные полосы. Она держится вблизи актинии, среди щупалец которой укрывается.
+
+## Среда обитания и регион
+
+Обитает на мелководных тропических рифах восточной части Индийского океана и западной части Тихого океана.
+
+## Питание и особенности
+
+Подбирает мелких беспозвоночных и растительную пищу. Во время кормления обычно остаётся неподалёку от своей актинии. [Источник — Animal Diversity Web](https://animaldiversity.org/accounts/Amphiprion_ocellaris/).
+
+## Охранный статус
+
+Глобальная категория — LC (вызывает наименьшие опасения). [Сведения о статусе](https://doi.org/10.2305/IUCN.UK.2022-2.RLTS.T188321A1857718.en).
+
+---
+name: Ушастая аурелия (ушастая медуза)
+scientific_name: Aurelia aurita
+animal_group: беспозвоночное
+habitat: прибрежные морские воды
+range: Северная Атлантика и прилегающие моря
+diet: хищник (зоопланктон)
+iucn_status: NE
+status_checked: '2026-12-09'
+tags:
+- медуза
+- морской вид
+source: Aquarium of the Pacific
+source_url: https://www.aquariumofpacific.org/onlinelearningcenter/species/moon_jelly
+---
+
+# Ушастая аурелия (ушастая медуза)
+
+## Краткое описание
+
+Сквозь прозрачный купол взрослой медузы обычно видны четыре подковообразные структуры. По краю купола расположены короткие щупальца.
+
+## Среда обитания и регион
+
+Встречается в прибрежных морях, в том числе в североатлантическом регионе. Перемещается с течениями, сокращая купол.
+
+## Питание и особенности
+
+Питается зоопланктоном. Мелкие рачки и личинки задерживаются на поверхности тела и щупальцах и затем перемещаются ко рту. [Источник — Aquarium of the Pacific](https://www.aquariumofpacific.org/onlinelearningcenter/species/moon_jelly).
+
+## Охранный статус
+
+SeaLifeBase указывает NE (вид не оценён). Опубликованная глобальная оценка IUCN не подтверждена. [Сведения о статусе](https://www.sealifebase.se/FieldGuide/FieldGuideSummary.php?GenusName=Aurelia&SpeciesName=aurita).
+
+---
+name: Зелёная морская черепаха
+scientific_name: Chelonia mydas
+animal_group: рептилия
+habitat: прибрежное мелководье
+range: Тропические и субтропические моря
+diet: растительная пища (морские травы, водоросли)
+iucn_status: LC
+status_checked: '2026-12-09'
+tags:
+- черепаха
+- морской вид
+source: NOAA
+source_url: https://oceanservice.noaa.gov/facts/green-turtle.html
+---
+
+# Зелёная морская черепаха
+
+## Краткое описание
+
+Передние конечности этой черепахи превратились в ласты. Самки выходят на песчаные пляжи, чтобы отложить яйца.
+
+## Среда обитания и регион
+
+Встречается в тёплых водах Атлантического, Тихого и Индийского океанов. Взрослые черепахи часто кормятся на прибрежных лугах морских трав.
+
+## Питание и особенности
+
+Взрослые особи во многих популяциях питаются преимущественно растениями. У молодых рацион разнообразнее и включает мелких животных. [Источник — NOAA](https://oceanservice.noaa.gov/facts/green-turtle.html).
+
+## Охранный статус
+
+Глобальная категория — LC (вызывает наименьшие опасения). Речь идёт о глобальной оценке, опубликованной в 2025 году. Для отдельных популяций категории могут различаться. [Сведения о статусе](https://doi.org/10.2305/IUCN.UK.2025-2.RLTS.T4615A285108125.en).
+
+---
+name: Нильский крокодил
+scientific_name: Crocodylus niloticus
+animal_group: рептилия
+habitat: пресный водоём
+range: Африка
+diet: хищник (рыба, птицы, млекопитающие)
+iucn_status: LC
+status_checked: '2026-12-09'
+tags:
+- крокодил
+- пресноводный вид
+source: Gdańsk Zoo
+source_url: https://zoo.gdansk.pl/en/animals/nile-crocodile/
+---
+
+# Нильский крокодил
+
+## Краткое описание
+
+Глаза и ноздри крокодила расположены высоко. Животное может наблюдать за берегом, когда почти всё тело находится под водой.
+
+## Среда обитания и регион
+
+Обитает в реках, озёрах и болотах Африки. Выходит на открытые участки берега, чтобы погреться.
+
+## Питание и особенности
+
+Молодые крокодилы ловят небольших животных. В рацион взрослых входят рыбы, водоплавающие птицы и млекопитающие. [Источник — Gdańsk Zoo](https://zoo.gdansk.pl/en/animals/nile-crocodile/).
+
+## Охранный статус
+
+Глобальная категория — LC (вызывает наименьшие опасения). [Сведения о статусе](https://iucncsg.org/wp-content/uploads/2026/10/SC-Minutes-May-2026-Agadir-Morocco.pdf#page=166).
+
+---
+name: Зелёная игуана
+scientific_name: Iguana iguana
+animal_group: рептилия
+habitat: тропический лес
+range: Центральная и Южная Америка
+diet: растительная пища (листья, цветки, плоды)
+iucn_status: LC
+status_checked: '2026-12-09'
+tags:
+- ящерица
+- древесный вид
+source: National Geographic
+source_url: https://www.nationalgeographic.com/animals/reptiles/facts/green-iguana
+---
+
+# Зелёная игуана
+
+## Краткое описание
+
+У зелёной игуаны длинный хвост, под горлом заметна кожная складка, а вдоль спины тянется гребень.
+
+## Среда обитания и регион
+
+Живёт в тропиках Америки. Много времени проводит на ветвях, в том числе над водой.
+
+## Питание и особенности
+
+Срывает листья и цветки, поедает плоды. Сильные пальцы с когтями помогают удерживаться на ветках во время кормления. [Источник — National Geographic](https://www.nationalgeographic.com/animals/reptiles/facts/green-iguana).
+
+## Охранный статус
+
+Глобальная категория — LC (вызывает наименьшие опасения). [Сведения о статусе](https://doi.org/10.2305/IUCN.UK.2022-2.RLTS.T174481A218317281.en).
+
+---
+name: Сетчатый питон
+scientific_name: Malayopython reticulatus
+animal_group: рептилия
+habitat: тропический лес
+range: Азия (Юго-Восточная Азия)
+diet: хищник (млекопитающие, птицы)
+iucn_status: LC
+status_checked: '2026-12-09'
+tags:
+- змея
+- питон
+source: Niabi Zoo
+source_url: https://www.niabizoo.com/animals-habitats-details/reticulated-python/
+---
+
+# Сетчатый питон
+
+## Краткое описание
+
+Названием питон обязан узору из переплетающихся линий на теле. Это одна из самых длинных современных змей.
+
+## Среда обитания и регион
+
+Обитает в лесах Юго-Восточной Азии, часто вблизи рек и болот. Хорошо плавает.
+
+## Питание и особенности
+
+Питается птицами и млекопитающими. В рационе небольших особей встречаются грызуны. [Источник — Niabi Zoo](https://www.niabizoo.com/animals-habitats-details/reticulated-python/).
+
+## Охранный статус
+
+Глобальная категория — LC (вызывает наименьшие опасения). [Сведения о статусе](https://www.gbif.org/dataset/19491596-35ae-4a91-9a98-85cf505f1bd3/taxon/183151).
+
+---
+name: Ужасный листолаз (золотая древолазка)
+scientific_name: Phyllobates terribilis
+animal_group: земноводное
+habitat: тропический лес
+range: Южная Америка (Колумбия)
+diet: хищник (мелкие насекомые)
+iucn_status: EN
+status_checked: '2026-12-09'
+tags:
+- лягушка
+- дневной вид
+source: Animal Diversity Web
+source_url: https://animaldiversity.org/accounts/Phyllobates_terribilis/
+---
+
+# Ужасный листолаз (золотая древолазка)
+
+## Краткое описание
+
+Небольшая дневная лягушка с яркой окраской. Встречаются жёлтые, оранжевые и светло-зелёные особи.
+
+## Среда обитания и регион
+
+Живёт во влажных низинных лесах тихоокеанского побережья Колумбии. Передвигается среди опавших листьев.
+
+## Питание и особенности
+
+Ищет в лесной подстилке мелких беспозвоночных, в том числе муравьёв. Быстрым движением языка захватывает добычу. [Источник — Animal Diversity Web](https://animaldiversity.org/accounts/Phyllobates_terribilis/).
+
+## Охранный статус
+
+Глобальная категория — EN (под угрозой исчезновения). [Сведения о статусе](https://www.iucnredlist.org/species/55264/85887889).
+
+---
+name: Комодский варан
+scientific_name: Varanus komodoensis
+animal_group: рептилия
+habitat: саванна
+range: Азия (Индонезия)
+diet: хищник (млекопитающие, птицы)
+iucn_status: EN
+status_checked: '2026-12-09'
+tags:
+- ящерица
+- островной вид
+source: Zoo Barcelona
+source_url: https://zoobarcelona.cat/en/animals/komodo-dragon
+---
+
+# Комодский варан
+
+## Краткое описание
+
+Комодский варан — крупнейшая современная ящерица. Раздвоенным языком он улавливает запахи и находит пищу.
+
+## Среда обитания и регион
+
+Встречается на нескольких индонезийских островах, включая Комодо и Флорес. Населяет сухие леса и саванны.
+
+## Питание и особенности
+
+Взрослые вараны питаются в том числе оленями и кабанами, а также падалью. Молодые ловят более мелкую добычу. [Источник — Zoo Barcelona](https://zoobarcelona.cat/en/animals/komodo-dragon).
+
+## Охранный статус
+
+Глобальная категория — EN (под угрозой исчезновения). [Сведения о статусе](https://doi.org/10.2305/IUCN.UK.2021-2.RLTS.T22884A123633058.en).
+
+# Исходное состояние перед объединением в один файл
+
+Исходный commit main: `6e6f0743934210986ca180c7c050f066dec732e0`.
+
+Исходные версии также остаются в истории GitHub. Здесь сохранены тексты файлов, которые планировалось менять или удалять.
+
+## README.md
+
+```markdown
+# Зоопарк: интеллектуальная база знаний о животных
+
+## Цель проекта
+Создать справочник о животных для посетителей зоопарка и школьников. Программа будет искать животных по признакам, находить похожие карточки и отвечать на вопросы.
+
+## Пользователи
+Посетители зоопарка, школьники, учителя.
+
+## Сведения в карточках
+В каждой карточке есть: название, научное название, группа, среда обитания, регион, питание, статус IUCN, дата проверки статуса и ссылка на источник.
+
+## Какие запросы поддерживает программа
+- Какие животные живут в Африке?
+- Какие виды питаются растительной пищей?
+- Найди животных со статусом EN (под угрозой исчезновения).
+- Покажи похожие виды.
+- Чем питается красная панда?
+```
+
+## demo.py
+
+```python
+"""Запустить из PyCharm или командой python demo.py."""
+from pathlib import Path
+
+from src.graph import build_graph
+from src.parser import load_articles
+
+
+def main():
+    cards = load_articles(Path(__file__).resolve().parent / "articles")
+    graph = build_graph(cards)
+    print(f"Всего карточек: {len(cards)}")
+    print("Виды:", ", ".join(sorted(card["name"] for card in cards)))
+    examples = [
+        ("Травоядные", {"diet": "растительная пища"}),
+        ("Все виды со статусом EN", {"iucn_status": "EN"}),
+        ("Все птицы", {"animal_group": "птица"}),
+        ("Травоядные Африки", {"range": "Африка", "diet": "растительная пища"}),
+        ("Птицы со статусом EN", {"animal_group": "птица", "iucn_status": "EN"}),
+        ("Млекопитающие саванны", {"animal_group": "млекопитающее", "habitat": "саванна"}),
+    ]
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--expect", type=int, help="Ожидаемое число карточек")
+    expected = parser.parse_args().expect
+    if expected is not None and expected != len(cards):
+        raise SystemExit(f"Ожидалось {expected}, найдено {len(cards)}.")
+    for title, filters in examples:
+        print(f"\n{title}")
+        for card in graph.find(**filters):
+            print(f"  {card['name']} — {card['source_url']}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+## docs/architecture.md
+
+```markdown
+# Архитектура программы
+
+Схема работы программы:
+
+[Карточки животных (.md)] 
+          ↓ 
+    [parser.py] (читает файлы)
+          ↓
+[graph.py] и [search.py] (строят связи и ищут)
+          ↓
+     [app.py] (принимает вопрос)
+          ↓
+[Ответ с указанием источника]
+```
+
+## src/__init__.py
+
+```python
+
+```
+
+## src/parser.py
+
+```python
+"""Чтение карточек с YAML в начале Markdown-файла."""
+from pathlib import Path
+
+import frontmatter
+import yaml
+
+
+FIELDS = """name scientific_name animal_group habitat range diet iucn_status
+status_checked tags source source_url""".split()
+
+
+def load_articles(articles_dir):
+    """Вернуть список словарей с полями карточки, текстом body и путём path."""
+    root = Path(articles_dir)
+    if not root.is_dir():
+        raise FileNotFoundError(f"Папка карточек не найдена: {root}")
+    articles = []
+    for path in sorted(root.rglob("*.md")):
+        text = path.read_text(encoding="utf-8-sig")
+        lines = text.splitlines()
+        if not lines or lines[0].strip() != "---" or "---" not in lines[1:]:
+            raise ValueError(f"{path}: отсутствует разделитель YAML")
+        try:
+            article = frontmatter.loads(text)
+        except (yaml.YAMLError, ValueError, TypeError) as exc:
+            raise ValueError(f"{path}: ошибка YAML: {exc}") from exc
+        data = article.metadata
+        if not article.content.strip():
+            raise ValueError(f"{path}: пустой текст карточки")
+        for field in FIELDS:
+            if not data.get(field):
+                raise ValueError(f"{path}: отсутствует значение {field}")
+            if field not in ("tags", "status_checked") and not isinstance(data[field], str):
+                raise ValueError(f"{path}: поле {field} должно быть строкой")
+        if not isinstance(data["tags"], list) or not all(isinstance(t, str) for t in data["tags"]):
+            raise ValueError(f"{path}: tags должен быть списком строк")
+        data["status_checked"] = str(data["status_checked"])
+        data["body"] = article.content.strip()
+        data["path"] = str(path)
+        articles.append(data)
+    return articles
+```
+
+## src/graph.py
+
+```python
+"""Двудольный граф: узел признака связан с видами, обладающими этим признаком."""
+import networkx as nx
+
+
+FILTERS = ("animal_group", "habitat", "range", "diet", "iucn_status", "tags")
+
+
+def normalize(value):
+    return " ".join(value.casefold().replace("ё", "е").split())
+
+
+class AnimalGraph:
+    def __init__(self, articles):
+        self.articles = {}
+        self.graph = nx.Graph()
+        for card in articles:
+            species = card["scientific_name"]
+            if species in self.articles:
+                raise ValueError(f"Повтор научного названия: {species}")
+            self.articles[species] = card
+            for field in FILTERS:
+                values = card[field] if field == "tags" else [card[field]]
+                for value in values:
+                    full = normalize(value)
+                    self.graph.add_edge(species, (field, full))
+                    # Например, «Азия (Китай)» доступна и по общему региону «Азия».
+                    base = full.partition("(")[0].strip()
+                    self.graph.add_edge(species, (field, base))
+
+    def find(self, **filters):
+        """Пересечение признаков. Без фильтров вернуть все карточки."""
+        matches = set(self.articles)
+        for field, value in filters.items():
+            if field not in FILTERS:
+                raise ValueError(f"Неизвестный фильтр: {field}")
+            node = (field, normalize(value))
+            if node not in self.graph:
+                return []
+            matches.intersection_update(self.graph.neighbors(node))
+        return sorted((self.articles[key] for key in matches), key=lambda card: card["name"])
+
+
+def build_graph(articles):
+    return AnimalGraph(articles)
+```
+
+
+# Архитектура программы
+
+Программа собрана в одном корневом файле `app.py`.
+
+Карточки животных в `articles/` → загрузка Markdown → поиск по вопросу и признакам → RAG-ответ по найденным карточкам → экран Streamlit с источниками и картой связей.
+
+Если локальная Ollama не запущена, приложение показывает найденные карточки и сообщает, что модель недоступна.
+
+# Онтология базы знаний зоопарка
+
+Центральное понятие — биологический вид. Одна карточка описывает один вид. Научное название служит идентификатором, русское выводится пользователю. Граф связывает виды с признаками. Два вида имеют общий признак, если связаны с одним узлом, например фламинго и розовый пеликан связаны со средой «водно-болотные угодья».
+
+| Понятие или свойство | Поле YAML | Пример для пеликана |
+|---|---|---|
+| Название вида | name | Розовый пеликан |
+| Идентификатор вида | scientific_name | Pelecanus onocrotalus |
+| Принадлежит группе | animal_group | птица |
+| Живёт в среде | habitat | водно-болотные угодья |
+| Встречается в регионе | range | Африка |
+| Имеет тип питания | diet | хищник (рыба) |
+| Имеет охранный статус | iucn_status | LC |
+| Дата сверки статуса с источником | status_checked | 2026-12-09 |
+| Характеризуется тегами | tags | околоводная птица, стайная птица |
+| Название источника | source | Gdańsk Zoo |
+| Адрес страницы вида | source_url | URL из карточки |
+
+## Схема
+
+```mermaid
+flowchart TD
+    V["Вид"] -->|принадлежит| G["Группа животных"]
+    V -->|обитает в| H["Среда обитания"]
+    V -->|встречается в| R["Регион"]
+    V -->|имеет тип питания| D["Питание"]
+    V -->|имеет категорию| S["Охранный статус"]
+    C["Карточка"] -->|ссылается на| I["Источник"]
+    C -->|описывает| V
+    V -->|характеризуется| T["Тег"]
+```
+
+Граф хранит обратные связи от значений признаков к научным названиям. Тип поля входит в ключ узла, поэтому тег «хищник» и тип питания «хищник» различаются. Имя источника, адрес и дата проверки остаются свойствами карточки.
+
+## Правила заполнения и поиска
+
+1. Используйте поля из таблицы. В tags укажите YAML-список, дату записывайте в формате ГГГГ-ММ-ДД. Парсер выдаёт дату строкой.
+2. Для группы используйте единственное число. Для птиц значение — «птица». Основной тип питания укажите перед скобками, подробности — внутри.
+3. Поиск по «хищник» включает «хищник (рыба)». Для более узкого запроса можно передать полное значение. В полях с составными регионами поиск использует записанное значение целиком либо часть перед скобками.
+4. Несколько фильтров применяются одновременно. Например, запрос по группе «птица» и статусу EN возвращает императорского пингвина. Добавление карточки в любую подпапку articles включает вид в граф при следующей загрузке.
+
+# Сценарии использования
+
+1. **Вопрос:** Какие травоядные животные живут в Африке?
+   **Ожидаемый ответ:** Программа показывает карточки животных с регионом «Африка» и типом питания «растительная пища» (например, африканский слон, жираф).
+
+2. **Вопрос:** Какие виды живут в тропическом лесу?
+   **Ожидаемый ответ:** Карточки с habitat «тропический лес» (орангутан, шимпанзе).
+
+3. **Вопрос:** Найди животных со статусом EN.
+   **Ожидаемый ответ:** Список видов, у которых в карточке указано `iucn_status: EN`.
+
+4. **Вопрос:** Чем питается красная панда?
+   **Ожидаемый ответ:** В карточке указано питание (бамбук, листья, побеги).
+
+5. **Вопрос:** Покажи похожие виды.
+   **Ожидаемый ответ:** Программа находит карточки с общими признаками (например, оба вида — млекопитающие, живущие в Азии).
+
+6. **Вопрос:** Какие млекопитающие живут в саванне?
+   **Ожидаемый ответ:** Карточки с habitat «саванна» и группой «млекопитающее».
+
+7. **Вопрос:** Какие животные находятся под угрозой исчезновения?
+   **Ожидаемый ответ:** Виды со статусами EN, CR и т.п.
